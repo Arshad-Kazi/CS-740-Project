@@ -68,6 +68,10 @@ namespace autoscale {
     uint32_t clientsPerLeaf = 8;     // client slots per rack
     uint32_t maxBackends = 0;        // nLeaf * backendsPerLeaf
     uint32_t nClients = 0;           // nLeaf * clientsPerLeaf
+    uint32_t nStorage = 4;           // storage servers on the storage leaf
+    uint32_t storageLeaf = 0;        // leaf index of the storage rack (== nLeaf)
+    uint64_t storageRead = 4000000000ULL; // 4 Gbps default storage read rate
+    uint32_t storageRR = 0;          // round-robin cursor across storage nodes
 
     const uint64_t ACCESS_SPEED = 10000000000ULL; // 10G  server/client <-> leaf
     const uint64_t FABRIC_SPEED = 40000000000ULL; // 40G  leaf <-> core
@@ -88,6 +92,12 @@ namespace autoscale {
     std::vector<std::vector<Pipe*> >     pClientLeaf;
     std::vector<std::vector<Queue*> >    qLeafClient;
     std::vector<std::vector<Pipe*> >     pLeafClient;
+
+    std::vector<Queue*>                  qStoRead;      // [storage] read-rate limiter
+    std::vector<Queue*>                  qStoOut;       // [storage] NIC egress
+    std::vector<Pipe*>                   pStoOut;
+    std::vector<Queue*>                  qStoIn;        // [storage] NIC ingress (ACKs)
+    std::vector<Pipe*>                   pStoIn;
 
     std::vector<std::vector<CsigQueue*> > qLeafCore;     // [leaf][core]
     std::vector<std::vector<Pipe*> >      pLeafCore;
@@ -171,14 +181,17 @@ autoscale_testbed(const ArgList &args, Logfile &logfile)
 
     /* ---- Fleet and control ---- */
     uint32_t Leaves = 8, Cores = 4, Backends = 8, Clients = 8;
+    uint32_t StorageNodes = 4;
+    double StorageReadGbps = 4.0;
     uint32_t InitServers = 4;
     double BootDelayMs = 10.0;
     double ControlMs   = 2.0;
     string LbServer = "p2c";
     string LbPath   = "ecmp";
     string ScalePolicy = "target";
-    string ScaleMode = "fixed";      // "fixed" (timer bootdelay) or "transfer" (weight transfer)
+    string ScaleMode = "fixed";      // "fixed" (timer), "storage" (ECMP storage pull), or "transfer" (CSIG peer transfer)
     string TransferModeStr = "k_peers"; // "k_peers", "single", or "relay"
+    string TransferPath = "csig";    // "csig" (CSIG WRR across cores) or "ecmp" (standard ECMP)
     double ModelSizeMB = 50.0;       // parameter set size in MB
     double ModelFraction = 0.10;     // fraction of model parameters to copy (e.g. 10%)
     uint32_t TransferK = 4;          // number of active donor nodes (k_peers mode)
@@ -208,6 +221,8 @@ autoscale_testbed(const ArgList &args, Logfile &logfile)
     parseInt(args, "cores", Cores);
     parseInt(args, "backends", Backends);
     parseInt(args, "clients", Clients);
+    parseInt(args, "storage_nodes", StorageNodes);
+    parseDouble(args, "storage_read", StorageReadGbps);
     parseInt(args, "init_servers", InitServers);
     parseDouble(args, "bootdelay", BootDelayMs);
     parseDouble(args, "control", ControlMs);
@@ -216,6 +231,7 @@ autoscale_testbed(const ArgList &args, Logfile &logfile)
     parseString(args, "scaler", ScalePolicy);
     parseString(args, "scale_mode", ScaleMode);
     parseString(args, "transfer_mode", TransferModeStr);
+    parseString(args, "transfer_path", TransferPath);
     parseDouble(args, "model_size", ModelSizeMB);
     parseDouble(args, "model_fraction", ModelFraction);
     parseInt(args, "transfer_k", TransferK);
@@ -237,8 +253,13 @@ autoscale_testbed(const ArgList &args, Logfile &logfile)
     parseDouble(args, "conga_aging", AgingUs);
 
     /* ---- Validate ---- */
-    if (Leaves < 1 || Cores < 1 || Backends < 1 || Clients < 1) {
-        cerr << "--leaves/--cores/--backends/--clients must all be >= 1" << endl;
+    if (Leaves < 1 || Cores < 1 || Backends < 1 || Clients < 1 || StorageNodes < 1) {
+        cerr << "--leaves/--cores/--backends/--clients/--storage_nodes must all be >= 1" << endl;
+        exit(1);
+    }
+    if (ScaleMode != "fixed" && ScaleMode != "transfer" && ScaleMode != "storage") {
+        cerr << "Unknown --scale_mode=" << ScaleMode
+             << " (expected fixed, storage, or transfer)" << endl;
         exit(1);
     }
     nLeaf = Leaves;
@@ -247,6 +268,9 @@ autoscale_testbed(const ArgList &args, Logfile &logfile)
     clientsPerLeaf = Clients;
     maxBackends = nLeaf * backendsPerLeaf;
     nClients = nLeaf * clientsPerLeaf;
+    nStorage = StorageNodes;
+    storageLeaf = nLeaf;
+    storageRead = speedFromGbps(StorageReadGbps);
 
     if (InitServers < 1 || InitServers > maxBackends) {
         cerr << "--init_servers must be between 1 and " << maxBackends
@@ -339,12 +363,27 @@ autoscale_testbed(const ArgList &args, Logfile &logfile)
         }
     }
 
-    qLeafCore.assign(nLeaf, vector<CsigQueue*>(nCore, NULL));
-    pLeafCore.assign(nLeaf, vector<Pipe*>(nCore, NULL));
-    qCoreLeaf.assign(nCore, vector<CsigQueue*>(nLeaf, NULL));
-    pCoreLeaf.assign(nCore, vector<Pipe*>(nLeaf, NULL));
+    uint32_t nTotalLeaves = (ScaleMode == "storage") ? (nLeaf + 1) : nLeaf;
+    if (ScaleMode == "storage") {
+        qStoRead.assign(nStorage, NULL);
+        qStoOut.assign(nStorage, NULL);  pStoOut.assign(nStorage, NULL);
+        qStoIn.assign(nStorage, NULL);   pStoIn.assign(nStorage, NULL);
+        for (uint32_t s = 0; s < nStorage; s++) {
+            string id = to_string(s);
+            qStoRead[s] = makeQueue(storageRead, NIC_BUFFER, "q-sto-read-" + id);
+            qStoOut[s] = makeQueue(ACCESS_SPEED, NIC_BUFFER, "q-sto-out-" + id);
+            pStoOut[s] = makePipe("p-sto-out-" + id);
+            qStoIn[s] = makeQueue(ACCESS_SPEED, ACCESS_BUFFER, "q-sto-in-" + id);
+            pStoIn[s] = makePipe("p-sto-in-" + id);
+        }
+    }
 
-    for (uint32_t l = 0; l < nLeaf; l++) {
+    qLeafCore.assign(nTotalLeaves, vector<CsigQueue*>(nCore, NULL));
+    pLeafCore.assign(nTotalLeaves, vector<Pipe*>(nCore, NULL));
+    qCoreLeaf.assign(nCore, vector<CsigQueue*>(nTotalLeaves, NULL));
+    pCoreLeaf.assign(nCore, vector<Pipe*>(nTotalLeaves, NULL));
+
+    for (uint32_t l = 0; l < nTotalLeaves; l++) {
         for (uint32_t c = 0; c < nCore; c++) {
             string id = to_string(l) + "-" + to_string(c);
             qLeafCore[l][c] = makeCsigQueue(FABRIC_SPEED, FABRIC_BUFFER, "q-leaf-core-" + id);
@@ -367,17 +406,29 @@ autoscale_testbed(const ArgList &args, Logfile &logfile)
     WeightTransferPool::TransferMode transferMode = WeightTransferPool::K_PEERS;
     if (!WeightTransferPool::parseTransferMode(TransferModeStr, transferMode)) {
         cerr << "Unknown --transfer_mode=" << TransferModeStr
-             << " (expected k_peers, single, or relay)" << endl;
+             << " (expected k_peers, single, relay, or storage)" << endl;
+        exit(1);
+    }
+
+    bool transferEcmp = false;
+    if (TransferPath == "ecmp") {
+        transferEcmp = true;
+    } else if (TransferPath != "csig") {
+        cerr << "Unknown --transfer_path=" << TransferPath
+             << " (expected csig or ecmp)" << endl;
         exit(1);
     }
 
     ElasticFleet *activeFleet = NULL;
-    if (ScaleMode == "transfer") {
+    if (ScaleMode == "transfer" || ScaleMode == "storage") {
+        WeightTransferPool::TransferMode mode =
+            (ScaleMode == "storage") ? WeightTransferPool::STORAGE : transferMode;
         uint64_t modelBytes = (uint64_t)(ModelSizeMB * 1000000.0);
         wtPool = new WeightTransferPool(maxBackends, InitServers, nLeaf, nCore,
                                         modelBytes, ModelFraction, TransferK,
                                         TransferChunkSize, eh, generateTransferRoute,
-                                        getUplinkCsigAbw, transferMode, TransferFanout);
+                                        getUplinkCsigAbw, mode, TransferFanout,
+                                        transferEcmp, RngSeed);
         wtPool->setPolicy(serverPolicy);
         for (uint32_t b = 0; b < maxBackends; b++) {
             wtPool->setEgressQueue(b, qBackendLeaf[backendLeaf(b)][backendSlot(b)]);
@@ -550,7 +601,7 @@ autoscale::RunStats::doNextEvent()
     uint64_t dispatches = wtPool ? wtPool->_dispatches : pool->_dispatches;
 
     uint64_t fabricBytes = 0;
-    for (uint32_t l = 0; l < nLeaf; l++) {
+    for (size_t l = 0; l < qLeafCore.size(); l++) {
         for (uint32_t c = 0; c < nCore; c++) {
             fabricBytes += qLeafCore[l][c]->bytesSent();
         }
@@ -663,11 +714,38 @@ autoscale::generateTransferRoute(uint32_t srcNode,
                                  route_t *&fwd,
                                  route_t *&rev)
 {
-    uint32_t srcLeaf = backendLeaf(srcNode), srcSlot = backendSlot(srcNode);
     uint32_t dstLeaf = backendLeaf(dstNode), dstSlot = backendSlot(dstNode);
 
     fwd = new route_t();
     rev = new route_t();
+
+    if (srcNode == UINT32_MAX) {
+        /* Storage -> booting node: standard ECMP core selection (no CSIG scheduling). */
+        uint32_t s = storageRR++ % nStorage;
+        uint32_t ecmpCore = lbRng() % nCore;
+
+        fwd->push_back(qStoRead[s]);
+        fwd->push_back(qStoOut[s]);
+        fwd->push_back(pStoOut[s]);
+        fwd->push_back(qLeafCore[storageLeaf][ecmpCore]);
+        fwd->push_back(pLeafCore[storageLeaf][ecmpCore]);
+        fwd->push_back(qCoreLeaf[ecmpCore][dstLeaf]);
+        fwd->push_back(pCoreLeaf[ecmpCore][dstLeaf]);
+        fwd->push_back(qLeafBackend[dstLeaf][dstSlot]);
+        fwd->push_back(pLeafBackend[dstLeaf][dstSlot]);
+
+        rev->push_back(qBackendLeaf[dstLeaf][dstSlot]);
+        rev->push_back(pBackendLeaf[dstLeaf][dstSlot]);
+        rev->push_back(qLeafCore[dstLeaf][ecmpCore]);
+        rev->push_back(pLeafCore[dstLeaf][ecmpCore]);
+        rev->push_back(qCoreLeaf[ecmpCore][storageLeaf]);
+        rev->push_back(pCoreLeaf[ecmpCore][storageLeaf]);
+        rev->push_back(qStoIn[s]);
+        rev->push_back(pStoIn[s]);
+        return;
+    }
+
+    uint32_t srcLeaf = backendLeaf(srcNode), srcSlot = backendSlot(srcNode);
 
     /* Forward route: src backend -> src leaf -> [core] -> dst leaf -> dst backend */
     fwd->push_back(qBackendLeaf[srcLeaf][srcSlot]);

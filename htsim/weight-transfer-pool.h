@@ -44,7 +44,8 @@ class WeightTransferPool : public EventSource, public ElasticFleet
         enum TransferMode {
             K_PEERS,       // k active donors, capacity-WRR + CSIG-WRR across cores
             SINGLE_DONOR,  // 1 active donor sends all chunks to booting nodes + CSIG-WRR
-            RELAY          // 1 initial donor -> fanout F booting nodes -> pipelined relay tree
+            RELAY,         // 1 initial donor -> fanout F booting nodes -> pipelined relay tree
+            STORAGE        // central storage server(s) send full payload via standard ECMP
         };
 
         static bool parseTransferMode(const std::string &s, TransferMode &out);
@@ -61,7 +62,9 @@ class WeightTransferPool : public EventSource, public ElasticFleet
                            transfer_route_gen_t routeGen,
                            csig_metric_fn_t csigMetricFn,
                            TransferMode mode = K_PEERS,
-                           uint32_t transferFanout = 2);
+                           uint32_t transferFanout = 2,
+                           bool transferEcmp = false,
+                           uint32_t rngSeed = 1729);
         virtual ~WeightTransferPool();
 
         void setPolicy(ServerPool::LbPolicy p) { _policy = p; }
@@ -102,10 +105,12 @@ class WeightTransferPool : public EventSource, public ElasticFleet
         void startTransfersForNode(uint32_t dstNode);
         void startSingleDonorBatch(const std::vector<uint32_t> &bootNodes);
         void startRelayBatch(const std::vector<uint32_t> &bootNodes);
+        void startStorageTransfer(uint32_t dstNode);
         int pickBestDonor(uint32_t excludeNode);
         std::vector<uint64_t> buildChunkSizes() const;
         uint32_t sendAllChunksFromDonor(uint32_t srcNode, uint32_t dstNode,
                                         const std::vector<uint64_t> &chunkSizes);
+        std::vector<uint32_t> buildCoreSchedule(uint32_t x, uint32_t srcLeaf, uint32_t dstLeaf);
         bool launchChunkFlow(uint32_t srcNode, uint32_t dstNode, uint32_t core,
                              uint32_t chunkIdx, uint64_t sz);
         uint32_t pickCoreOnlineCsigWrr(uint32_t srcNode, uint32_t dstNode);
@@ -125,6 +130,8 @@ class WeightTransferPool : public EventSource, public ElasticFleet
         csig_metric_fn_t _csigMetricFn;
         TransferMode _transferMode;
         uint32_t _transferFanout;
+        bool _transferEcmp;
+        std::mt19937 _rng;
 
         ServerPool::LbPolicy _policy;
         std::vector<State> _state;

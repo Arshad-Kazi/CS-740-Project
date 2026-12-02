@@ -75,6 +75,7 @@ WeightTransferPool::parseTransferMode(const string &s, TransferMode &out)
     if (s == "k_peers" || s == "kpeers") { out = K_PEERS;      return true; }
     if (s == "single")                   { out = SINGLE_DONOR; return true; }
     if (s == "relay" || s == "tree")     { out = RELAY;        return true; }
+    if (s == "storage")                  { out = STORAGE;      return true; }
     return false;
 }
 
@@ -90,7 +91,9 @@ WeightTransferPool::WeightTransferPool(uint32_t maxServers,
                                        transfer_route_gen_t routeGen,
                                        csig_metric_fn_t csigMetricFn,
                                        TransferMode mode,
-                                       uint32_t transferFanout)
+                                       uint32_t transferFanout,
+                                       bool transferEcmp,
+                                       uint32_t rngSeed)
     : EventSource("WeightTransferPool"),
       _dispatches(0),
       _starts(0),
@@ -109,6 +112,8 @@ WeightTransferPool::WeightTransferPool(uint32_t maxServers,
       _csigMetricFn(csigMetricFn),
       _transferMode(mode),
       _transferFanout(transferFanout > 0 ? transferFanout : 2),
+      _transferEcmp(transferEcmp),
+      _rng(rngSeed),
       _policy(ServerPool::ROUND_ROBIN),
       _state(maxServers, OFF),
       _egress(maxServers, NULL),
@@ -184,6 +189,11 @@ WeightTransferPool::scaleUp(uint32_t n)
             break;
         case RELAY:
             startRelayBatch(bootNodes);
+            break;
+        case STORAGE:
+            for (uint32_t dstNode : bootNodes) {
+                startStorageTransfer(dstNode);
+            }
             break;
         case K_PEERS:
         default:
@@ -299,6 +309,27 @@ WeightTransferPool::launchChunkFlow(uint32_t srcNode,
     return true;
 }
 
+vector<uint32_t>
+WeightTransferPool::buildCoreSchedule(uint32_t x, uint32_t srcLeaf, uint32_t dstLeaf)
+{
+    vector<uint32_t> coreSchedule(x, 0);
+    if (srcLeaf == dstLeaf || _nCore <= 1) {
+        return coreSchedule;
+    }
+    if (_transferEcmp) {
+        for (uint32_t j = 0; j < x; j++) {
+            coreSchedule[j] = _rng() % _nCore;
+        }
+        return coreSchedule;
+    }
+    vector<double> coreWeights(_nCore, 1.0);
+    for (uint32_t c = 0; c < _nCore; c++) {
+        uint64_t abw = _csigMetricFn ? _csigMetricFn(srcLeaf, c) : 0;
+        coreWeights[c] = (abw > 0) ? (double)abw : 1.0;
+    }
+    return weightedRoundRobinSchedule(x, coreWeights);
+}
+
 uint32_t
 WeightTransferPool::sendAllChunksFromDonor(uint32_t srcNode,
                                            uint32_t dstNode,
@@ -308,17 +339,7 @@ WeightTransferPool::sendAllChunksFromDonor(uint32_t srcNode,
     uint32_t srcLeaf = backendLeaf(srcNode);
     uint32_t dstLeaf = backendLeaf(dstNode);
 
-    vector<uint32_t> coreSchedule;
-    if (srcLeaf == dstLeaf) {
-        coreSchedule.assign(x, 0);
-    } else {
-        vector<double> coreWeights(_nCore, 1.0);
-        for (uint32_t c = 0; c < _nCore; c++) {
-            uint64_t abw = _csigMetricFn ? _csigMetricFn(srcLeaf, c) : 0;
-            coreWeights[c] = (abw > 0) ? (double)abw : 1.0;
-        }
-        coreSchedule = weightedRoundRobinSchedule(x, coreWeights);
-    }
+    vector<uint32_t> coreSchedule = buildCoreSchedule(x, srcLeaf, dstLeaf);
 
     uint32_t launched = 0;
     for (uint32_t j = 0; j < x; j++) {
@@ -336,6 +357,9 @@ WeightTransferPool::pickCoreOnlineCsigWrr(uint32_t srcNode, uint32_t dstNode)
     uint32_t dstLeaf = backendLeaf(dstNode);
     if (srcLeaf == dstLeaf || _nCore <= 1) {
         return 0;
+    }
+    if (_transferEcmp) {
+        return _rng() % _nCore;
     }
 
     vector<double> weights(_nCore, 1.0);
@@ -366,6 +390,24 @@ WeightTransferPool::pickCoreOnlineCsigWrr(uint32_t srcNode, uint32_t dstNode)
     }
     current[best] -= sumWeight;
     return best;
+}
+
+void
+WeightTransferPool::startStorageTransfer(uint32_t dstNode)
+{
+    if (_transferBytes == 0) {
+        promoteToActive(dstNode);
+        return;
+    }
+
+    /* Standard datacenter storage pull: one full-payload flow routed via ECMP
+     * (no CSIG scheduling). _routeGen handles storage node & ECMP core selection. */
+    if (!launchChunkFlow(UINT32_MAX, dstNode, 0, 0, _transferBytes)) {
+        promoteToActive(dstNode);
+        return;
+    }
+
+    _booting[dstNode] = {1, EventList::Get().now()};
 }
 
 void
@@ -518,19 +560,7 @@ WeightTransferPool::startTransfersForNode(uint32_t dstNode)
         uint32_t srcNode = candidates[i].nodeId;
         uint32_t srcLeaf = backendLeaf(srcNode);
 
-        vector<uint32_t> coreSchedule;
-        if (srcLeaf == dstLeaf) {
-            // Same rack: local switching
-            coreSchedule.assign(x, 0);
-        } else {
-            // Query CSIG available bandwidth on uplinks to cores
-            vector<double> coreWeights(_nCore, 1.0);
-            for (uint32_t c = 0; c < _nCore; c++) {
-                uint64_t abw = _csigMetricFn ? _csigMetricFn(srcLeaf, c) : 0;
-                coreWeights[c] = (abw > 0) ? (double)abw : 1.0;
-            }
-            coreSchedule = weightedRoundRobinSchedule(x, coreWeights);
-        }
+        vector<uint32_t> coreSchedule = buildCoreSchedule(x, srcLeaf, dstLeaf);
 
         // Launch chunk flows
         for (uint32_t j = 0; j < x; j++) {

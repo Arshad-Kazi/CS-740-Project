@@ -4,7 +4,9 @@ A packet-level testbed for studying **how a data centre scales its backend
 fleet when traffic surges**, and what that costs in flow completion time.
 
 Built on the lab-2 htsim tree; the CONGA leaf switch and DRE queue are reused
-unchanged.
+unchanged, with fabric core links (`qLeafCore`, `qCoreLeaf`) extended via
+`CsigQueue` (which inherits from `DreQueue` to support both CSIG available-bandwidth
+telemetry and CONGA/DRE).
 
 ---
 
@@ -43,6 +45,28 @@ what really happens.
 
 [fg]: flow-generator.cpp
 
+### Scaling / boot modes (`--scale_mode`)
+
+A `BOOTING` node transitions to `ACTIVE` using one of three modes:
+
+* **`fixed` (default):** Fixed timer (`--bootdelay`), managed by `ServerPool`.
+* **`storage`:** Adds an extra storage leaf (`storageLeaf = nLeaf`) with
+  `--storage_nodes` servers read-rate limited at `--storage_read` Gbps. Each
+  booting node pulls `--model_size × --model_fraction` as a single TCP flow
+  routed via standard ECMP.
+* **`transfer`:** Peer-to-peer model parameter transfer via
+  `WeightTransferPool`, with three sub-modes (`--transfer_mode`):
+  * `k_peers` (default): Picks up to `--transfer_k` active donors with the
+    highest available capacity (`1 - utilization`) and splits chunks via
+    capacity-weighted round robin.
+  * `single`: Picks 1 highest-capacity active donor to send all chunks to the
+    booting nodes.
+  * `relay`: Picks 1 initial active donor to seed `--transfer_fanout` booting
+    nodes; each booting node pipelines chunks to its child booting nodes as
+    each chunk arrives.
+  Cross-rack transfer chunks select fabric cores via `--transfer_path` (`csig`
+  for CSIG available-bandwidth WRR, or `ecmp` for standard ECMP).
+
 ### ⚠ Timescale is compressed
 
 Simulating a real 30–60 s VM boot at 10 Gbps packet-level is out of reach.
@@ -58,7 +82,9 @@ ten milliseconds.**
 | File | Role |
 |---|---|
 | `test_autoscale_testbed.cpp` | Topology, wiring, route generation, arguments |
-| `server-pool.{h,cpp}` | ACTIVE set, boot delay, server load-balancing policies |
+| `server-pool.{h,cpp}` | ACTIVE set, fixed boot delay, server load-balancing policies |
+| `weight-transfer-pool.{h,cpp}` | `ElasticFleet` for `k_peers`, `single`, `relay`, and `storage` modes |
+| `csig-queue.{h,cpp}` | `CsigQueue` (extends `DreQueue` with per-window ABW tracking & header compare-and-replace) |
 | `autoscaler.{h,cpp}` | `EventSource` control loop: none / threshold / target |
 | `scripts/run_autoscale.sh` | Multi-seed experiment driver |
 | `scripts/autoscale_analyze.py` | Per-run metrics and time series |
@@ -71,8 +97,10 @@ Reused from lab 2: `leafswitch.{h,cpp}`, `dre-queue.{h,cpp}`.
 ## 3. Running it
 
 ```bash
-make
-./htsim --expt=4                      # defaults
+make                                  # or: make CXX=g++
+./htsim --expt=4                      # defaults (fixed boot delay)
+./htsim --expt=4 --scale_mode=storage --model_size=10 --model_fraction=0.1
+./htsim --expt=4 --scale_mode=transfer --transfer_mode=k_peers --transfer_path=csig --model_size=10 --model_fraction=0.1
 ./scripts/run_autoscale.sh all        # full sweep, ~2 min
 ./scripts/run_autoscale.sh boot       # just the boot-delay sweep
 FORCE=1 SEEDS="1 2 3" ./scripts/run_autoscale.sh scaler
@@ -100,6 +128,16 @@ Output: `results_autoscale/runs.csv` (one row per seed),
 | `--lb_server` | p2c | `rr` / `random` / `least` / `p2c` |
 | `--lb_path` | ecmp | `ecmp` / `conga` — fabric path LB |
 | `--flowdist` | uniform | `uniform` / `pareto` / `enterprise` / `datamining` |
+| `--scale_mode` | fixed | `fixed` / `storage` / `transfer` |
+| `--transfer_mode` | k_peers | `k_peers` / `single` / `relay` (for `--scale_mode=transfer`) |
+| `--transfer_path` | csig | `csig` / `ecmp` — fabric core selection for transfer chunks |
+| `--model_size` | 50.0 | Simulated LLM parameter set size, MB |
+| `--model_fraction` | 0.10 | Fraction of `model_size` transferred per booting node |
+| `--transfer_k` | 4 | Active donor nodes (`k_peers` mode) |
+| `--transfer_fanout` | 2 | Children per node (`relay` mode) |
+| `--chunk_size` | 100000 | Chunk size for peer transfers, bytes |
+| `--storage_nodes` | 4 | Storage servers on the storage leaf (`storage` mode) |
+| `--storage_read` | 4.0 | Per-server storage read rate, Gbps (`storage` mode) |
 
 **Do not use `--flowdist=datamining` for short runs.** It forces a 12.5 MB mean
 flow size ([workloads.cpp:20](workloads.cpp)), giving ~240 flows/sec — far too
@@ -127,6 +165,12 @@ inflated the tail.
 
 Also reported: p99 ratio, peak/final fleet size, and `server_seconds` — the
 integral of active servers over time, i.e. **the cost of the scaling decisions**.
+
+`RunStats` also reports end-to-end user request latency directly (`user_requests`,
+`fct_mean_us`, `fct_p50_us`, `fct_p90_us`, `fct_p99_us`, `fct_max_us`). Both
+`UserFlowGenerator` and `scripts/autoscale_analyze.py` filter out internal
+weight-transfer flows (`transfer-*`, `wt-*`, `warm-*`) so only user inference
+requests are measured.
 
 **p99 is noisy on a heavy-tailed workload.** Every config runs over 5 seeds and
 is reported as median with min–max spread. *Overlapping spreads mean the
