@@ -57,6 +57,7 @@
 #include "pipe.h"
 #include "test.h"
 #include "dre-queue.h"
+#include "csig-queue.h"
 #include "gpu-fleet.h"
 #include "warmup-policy.h"
 #include "warmup-manager.h"
@@ -112,8 +113,8 @@ namespace gpuwarm {
     uint32_t storageRR = 0;
 
     /* ---- Fabric: leaves 0..nRacks-1 are GPU racks, nRacks is storage ---- */
-    std::vector<std::vector<DreQueue*> > qLeafCore, qCoreLeaf;
-    std::vector<std::vector<Pipe*> >     pLeafCore, pCoreLeaf;
+    std::vector<std::vector<CsigQueue*> > qLeafCore, qCoreLeaf;
+    std::vector<std::vector<Pipe*> >      pLeafCore, pCoreLeaf;
 
     GpuFleet *fleet = NULL;
     WarmupManager *warmup = NULL;
@@ -122,11 +123,13 @@ namespace gpuwarm {
 
     void servingRoute(route_t *&fwd, route_t *&rev, uint32_t &src, uint32_t &dst);
     void warmupRoute(const PullTask &task, uint32_t dstNode, route_t *&fwd, route_t *&rev);
-    void addFabric(route_t *r, uint32_t srcLeaf, uint32_t dstLeaf);
+    void addFabric(route_t *r, uint32_t srcLeaf, uint32_t dstLeaf, int core = -1);
+    uint64_t getUplinkCsigAbw(uint32_t srcLeaf, uint32_t core);
 
     Pipe *mkPipe(double us, const std::string &n);
     Queue *mkQueue(uint64_t bw, uint64_t buf, const std::string &n);
     DreQueue *mkDre(uint64_t bw, uint64_t buf, const std::string &n);
+    CsigQueue *mkCsig(uint64_t bw, uint64_t buf, const std::string &n);
 
     class RunStats : public EventSource
     {
@@ -171,6 +174,9 @@ gpu_warmup_testbed(const ArgList &args, Logfile &logfile)
     double StorageReadGbps = 4.0, NvlinkGbps = 100.0;
     double StateSizeMB = 50.0;
     string Placement = "packed", Warmup = "storage";
+    string TransferModeStr = "nearest"; // "nearest" (legacy expt 5), "k_peers", "single", or "relay"
+    string TransferPath = "csig";       // "csig" or "ecmp"
+    uint32_t TransferK = 4, TransferFanout = 2, TransferChunkSize = 100000;
 
     /* ---- Control ---- */
     double ControlMs = 2.0;
@@ -205,6 +211,11 @@ gpu_warmup_testbed(const ArgList &args, Logfile &logfile)
     parseDouble(args, "statesize", StateSizeMB);
     parseString(args, "placement", Placement);
     parseString(args, "warmup", Warmup);
+    parseString(args, "transfer_mode", TransferModeStr);
+    parseString(args, "transfer_path", TransferPath);
+    parseInt(args, "transfer_k", TransferK);
+    parseInt(args, "transfer_fanout", TransferFanout);
+    parseInt(args, "chunk_size", TransferChunkSize);
 
     parseDouble(args, "control", ControlMs);
     parseString(args, "scaler", ScalePolicy);
@@ -257,7 +268,28 @@ gpu_warmup_testbed(const ArgList &args, Logfile &logfile)
         exit(1);
     }
 
-    WarmupPolicy *policy = makeWarmupPolicy(Warmup);
+    WarmupPolicy *policy = NULL;
+    if (Warmup == "peer" && TransferModeStr != "nearest") {
+        WeightTransferPool::TransferMode tMode = WeightTransferPool::K_PEERS;
+        if (!WeightTransferPool::parseTransferMode(TransferModeStr, tMode) ||
+            tMode == WeightTransferPool::STORAGE) {
+            cerr << "Unknown --transfer_mode=" << TransferModeStr
+                 << " (expected nearest, k_peers, single, or relay)" << endl;
+            exit(1);
+        }
+        bool tEcmp = false;
+        if (TransferPath == "ecmp") {
+            tEcmp = true;
+        } else if (TransferPath != "csig") {
+            cerr << "Unknown --transfer_path=" << TransferPath
+                 << " (expected csig or ecmp)" << endl;
+            exit(1);
+        }
+        policy = new CsigPeerPolicy(tMode, nCore, TransferK, TransferFanout,
+                                    TransferChunkSize, tEcmp, RngSeed, getUplinkCsigAbw);
+    } else {
+        policy = makeWarmupPolicy(Warmup);
+    }
     if (policy == NULL) {
         cerr << "Unknown --warmup=" << Warmup
              << " (storage, peer or peer-racklocal)" << endl;
@@ -340,17 +372,17 @@ gpu_warmup_testbed(const ArgList &args, Logfile &logfile)
         pStoIn[s] = mkPipe(LINK_DELAY, "p-sto-in-" + id);
     }
 
-    qLeafCore.assign(nLeaves, vector<DreQueue*>(nCore, NULL));
+    qLeafCore.assign(nLeaves, vector<CsigQueue*>(nCore, NULL));
     pLeafCore.assign(nLeaves, vector<Pipe*>(nCore, NULL));
-    qCoreLeaf.assign(nCore, vector<DreQueue*>(nLeaves, NULL));
+    qCoreLeaf.assign(nCore, vector<CsigQueue*>(nLeaves, NULL));
     pCoreLeaf.assign(nCore, vector<Pipe*>(nLeaves, NULL));
 
     for (uint32_t l = 0; l < nLeaves; l++) {
         for (uint32_t c = 0; c < nCore; c++) {
             string id = to_string(l) + "-" + to_string(c);
-            qLeafCore[l][c] = mkDre(FABRIC_SPEED, FABRIC_BUFFER, "q-leaf-core-" + id);
+            qLeafCore[l][c] = mkCsig(FABRIC_SPEED, FABRIC_BUFFER, "q-leaf-core-" + id);
             pLeafCore[l][c] = mkPipe(LINK_DELAY, "p-leaf-core-" + id);
-            qCoreLeaf[c][l] = mkDre(FABRIC_SPEED, FABRIC_BUFFER, "q-core-leaf-" + id);
+            qCoreLeaf[c][l] = mkCsig(FABRIC_SPEED, FABRIC_BUFFER, "q-core-leaf-" + id);
             pCoreLeaf[c][l] = mkPipe(LINK_DELAY, "p-core-leaf-" + id);
         }
     }
@@ -524,28 +556,37 @@ gpuwarm::warmupRoute(const PullTask &task,
      * bypasses the GPU's serving pipeline. */
     fwd->push_back(qNicOut[donor]);
     fwd->push_back(pNicOut[donor]);
-    addFabric(fwd, srcLeaf, dLeaf);
+    addFabric(fwd, srcLeaf, dLeaf, task.core);
     fwd->push_back(qNicIn[dstNode]);
     fwd->push_back(pNicIn[dstNode]);
 
     rev->push_back(qNicOut[dstNode]);
     rev->push_back(pNicOut[dstNode]);
-    addFabric(rev, dLeaf, srcLeaf);
+    addFabric(rev, dLeaf, srcLeaf, task.core);
     rev->push_back(qNicIn[donor]);
     rev->push_back(pNicIn[donor]);
 }
 
 void
-gpuwarm::addFabric(route_t *r, uint32_t srcLeaf, uint32_t dstLeaf)
+gpuwarm::addFabric(route_t *r, uint32_t srcLeaf, uint32_t dstLeaf, int core)
 {
     if (srcLeaf == dstLeaf) {
         return;   // same leaf switches locally
     }
-    uint32_t c = rng() % nCore;   // ECMP
+    uint32_t c = (core >= 0 && (uint32_t)core < nCore) ? (uint32_t)core : (rng() % nCore);
     r->push_back(qLeafCore[srcLeaf][c]);
     r->push_back(pLeafCore[srcLeaf][c]);
     r->push_back(qCoreLeaf[c][dstLeaf]);
     r->push_back(pCoreLeaf[c][dstLeaf]);
+}
+
+uint64_t
+gpuwarm::getUplinkCsigAbw(uint32_t srcLeaf, uint32_t core)
+{
+    if (srcLeaf <= nRacks && core < nCore && qLeafCore[srcLeaf][core]) {
+        return qLeafCore[srcLeaf][core]->currentAbwBps();
+    }
+    return 0;
 }
 
 /* ---------------- End-of-run summary ---------------- */
@@ -627,6 +668,14 @@ DreQueue *
 gpuwarm::mkDre(uint64_t bw, uint64_t buf, const string &n)
 {
     DreQueue *q = new DreQueue(bw, buf, NULL);
+    q->setName(n);
+    return q;
+}
+
+CsigQueue *
+gpuwarm::mkCsig(uint64_t bw, uint64_t buf, const string &n)
+{
+    CsigQueue *q = new CsigQueue(bw, buf, NULL);
     q->setName(n);
     return q;
 }

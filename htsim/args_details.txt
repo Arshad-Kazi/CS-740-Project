@@ -37,8 +37,9 @@
     val=storage # central storage server(s) on a dedicated storage leaf send full payload via standard ECMP
     val=transfer # model weight transfer from peer nodes over the fabric using CSIG
 
---transfer_mode: # used when --scale_mode=transfer
-    val=k_peers # default: k active donors chosen by capacity WRR, chunks distributed across cores via CSIG WRR
+--transfer_mode: # used when --scale_mode=transfer (--expt=4) or --warmup=peer (--expt=5)
+    val=nearest # default in --expt=5: single least-loaded peer (legacy NearestPeerPolicy)
+    val=k_peers # default in --expt=4: k active donors chosen by capacity WRR, chunks distributed across cores via CSIG WRR
     val=single # 1 highest-capacity active donor sends all chunks to booting nodes via CSIG WRR
     val=relay # 1 initial active donor -> fanout F booting nodes -> pipelined relay tree via CSIG WRR
 

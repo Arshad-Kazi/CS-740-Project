@@ -188,9 +188,11 @@ WarmupManager::finishFlow(uint32_t flow_id)
 
     /* Adaptive policies get a chance to schedule follow-up transfers. */
     vector<PullTask> more = _policy->onTaskComplete(node, task, *_fleet);
-    if (!more.empty()) {
-        issue(node, more);
-        return;
+    for (size_t i = 0; i < more.size(); i++) {
+        uint32_t target = (more[i].dstNode >= 0) ? (uint32_t)more[i].dstNode : node;
+        if (_progress.count(target)) {
+            startTask(target, more[i]);
+        }
     }
 
     if (p.bytesDone >= _fleet->stateBytes() && p.outstanding == 0) {
