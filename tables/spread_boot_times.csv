@@ -1,0 +1,5 @@
+transfer_scheme,nodes_done,nodes_started,stuck,min_boot_ms,p50_boot_ms,p99_boot_ms,max_boot_ms,storage_mb,local_nvlink_mb,remote_peer_mb
+Storage (10G),24,24,0,40.008,52.198,78.427,78.427,1200.000,0.000,0.000
+Single Peer,10,10,0,69.568,134.143,179.158,179.158,0.000,0.000,500.000
+K-Peers (k=16),22,22,0,40.023,40.497,46.069,46.069,0.000,0.000,1100.000
+Relay (fanout=4),9,11,2,54.906,139.828,171.770,171.770,0.000,0.000,450.000
