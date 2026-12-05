@@ -1,0 +1,5 @@
+transfer_scheme,baseline_p99_fct_us,peak_p99_fct_us,peak_vs_baseline_x,degradation_window_ms
+Storage (10G),303.4,43050.4,141.9,14592.1
+Single Peer,4223.6,70443.2,16.7,2008.0
+K-Peers (k=16),252.2,4282.0,17.0,217.5
+Relay (fanout=4),1575.8,5129.9,3.3,75.8

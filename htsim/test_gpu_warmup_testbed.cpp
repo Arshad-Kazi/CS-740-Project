@@ -139,6 +139,17 @@ namespace gpuwarm {
         private:
             std::string _tag;
     };
+
+    class CsigMonitor : public EventSource
+    {
+        public:
+            CsigMonitor(simtime_picosec interval, simtime_picosec endTime)
+                : EventSource("CsigMonitor"), _interval(interval), _endTime(endTime) {}
+            void doNextEvent();
+        private:
+            simtime_picosec _interval;
+            simtime_picosec _endTime;
+    };
 }
 
 using namespace std;
@@ -177,6 +188,9 @@ gpu_warmup_testbed(const ArgList &args, Logfile &logfile)
     string TransferModeStr = "nearest"; // "nearest" (legacy expt 5), "k_peers", "single", or "relay"
     string TransferPath = "csig";       // "csig" or "ecmp"
     uint32_t TransferK = 4, TransferFanout = 2, TransferChunkSize = 100000;
+    uint32_t CrossRackOnly = 0;
+    uint32_t LogCsig = 0;
+    double LogCsigMs = 2.0;
 
     /* ---- Control ---- */
     double ControlMs = 2.0;
@@ -216,6 +230,9 @@ gpu_warmup_testbed(const ArgList &args, Logfile &logfile)
     parseInt(args, "transfer_k", TransferK);
     parseInt(args, "transfer_fanout", TransferFanout);
     parseInt(args, "chunk_size", TransferChunkSize);
+    parseInt(args, "cross_rack_only", CrossRackOnly);
+    parseInt(args, "log_csig", LogCsig);
+    parseDouble(args, "log_csig_ms", LogCsigMs);
 
     parseDouble(args, "control", ControlMs);
     parseString(args, "scaler", ScalePolicy);
@@ -286,7 +303,8 @@ gpu_warmup_testbed(const ArgList &args, Logfile &logfile)
             exit(1);
         }
         policy = new CsigPeerPolicy(tMode, nCore, TransferK, TransferFanout,
-                                    TransferChunkSize, tEcmp, RngSeed, getUplinkCsigAbw);
+                                    TransferChunkSize, tEcmp, RngSeed, getUplinkCsigAbw,
+                                    CrossRackOnly != 0);
     } else {
         policy = makeWarmupPolicy(Warmup);
     }
@@ -429,6 +447,12 @@ gpu_warmup_testbed(const ArgList &args, Logfile &logfile)
 
     RunStats *stats = new RunStats(string(policy->name()) + "/" + Placement);
     EventList::Get().sourceIsPending(*stats, endTime - 1);
+
+    if (LogCsig != 0) {
+        simtime_picosec iv = timeFromMs(LogCsigMs);
+        CsigMonitor *mon = new CsigMonitor(iv, endTime);
+        EventList::Get().sourceIsPending(*mon, iv);
+    }
 
     /* ================= Banner ================= */
 
@@ -678,4 +702,35 @@ gpuwarm::mkCsig(uint64_t bw, uint64_t buf, const string &n)
     CsigQueue *q = new CsigQueue(bw, buf, NULL);
     q->setName(n);
     return q;
+}
+
+void
+gpuwarm::CsigMonitor::doNextEvent()
+{
+    simtime_picosec now = EventList::Get().now();
+    if (now > _endTime) {
+        return;
+    }
+
+    double tMs = timeAsMs(now);
+    for (uint32_t l = 0; l <= nRacks; l++) {
+        bool anyUsed = false;
+        for (uint32_t c = 0; c < nCore; c++) {
+            if (qLeafCore[l][c]->currentAbwBps() < FABRIC_SPEED) {
+                anyUsed = true;
+                break;
+            }
+        }
+        if (!anyUsed) {
+            continue;
+        }
+        cout << fixed << setprecision(2) << "CsigABW t_ms " << tMs << " leaf " << l;
+        for (uint32_t c = 0; c < nCore; c++) {
+            double abwGbps = qLeafCore[l][c]->currentAbwBps() / 1e9;
+            cout << " c" << c << "=" << abwGbps << "G";
+        }
+        cout << endl;
+    }
+
+    EventList::Get().sourceIsPendingRel(*this, _interval);
 }

@@ -6,7 +6,7 @@
 using namespace std;
 
 // Default measurement window: 10 µs (10 000 000 ps).
-simtime_picosec CsigQueue::_tcsig = 10000000000ULL; // 10 µs in picoseconds
+simtime_picosec CsigQueue::_tcsig = 10000000ULL; // 10 µs in picoseconds
 
 CsigQueue::CsigQueue(linkspeed_bps bitrate,
                      mem_b maxsize,

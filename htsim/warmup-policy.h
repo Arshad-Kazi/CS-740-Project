@@ -219,7 +219,8 @@ class CsigPeerPolicy : public NearestPeerPolicy
                        uint64_t chunkSize,
                        bool transferEcmp,
                        uint32_t rngSeed,
-                       csig_metric_fn_t csigMetricFn)
+                       csig_metric_fn_t csigMetricFn,
+                       bool crossRackOnly = false)
             : NearestPeerPolicy(true),
               _mode(mode),
               _nCore(nCore > 0 ? nCore : 1),
@@ -228,7 +229,8 @@ class CsigPeerPolicy : public NearestPeerPolicy
               _chunkSize(chunkSize > 0 ? chunkSize : 100000),
               _ecmp(transferEcmp),
               _rng(rngSeed),
-              _csigMetricFn(csigMetricFn) {}
+              _csigMetricFn(csigMetricFn),
+              _crossRackOnly(crossRackOnly) {}
 
         const char *name() const
         {
@@ -249,23 +251,25 @@ class CsigPeerPolicy : public NearestPeerPolicy
                 return tasks;
             }
 
-            /* 1. Same-rack NVLink first (fast, free). */
+            /* 1. Same-rack NVLink first (fast, free), unless crossRackOnly is set. */
             uint32_t myRack = view.rackOf(node);
-            int bestLocal = PullTask::STORAGE;
-            double bestLocalCost = 1e9;
-            for (size_t i = 0; i < resident.size(); i++) {
-                uint32_t d = resident[i];
-                if (d == node || view.rackOf(d) != myRack) continue;
-                double cost = view.loadOf(d) + view.donationsInFlight(d);
-                if (cost < bestLocalCost) {
-                    bestLocalCost = cost;
-                    bestLocal = (int)d;
+            if (!_crossRackOnly) {
+                int bestLocal = PullTask::STORAGE;
+                double bestLocalCost = 1e9;
+                for (size_t i = 0; i < resident.size(); i++) {
+                    uint32_t d = resident[i];
+                    if (d == node || view.rackOf(d) != myRack) continue;
+                    double cost = view.loadOf(d) + view.donationsInFlight(d);
+                    if (cost < bestLocalCost) {
+                        bestLocalCost = cost;
+                        bestLocal = (int)d;
+                    }
                 }
-            }
-            if (bestLocal != PullTask::STORAGE) {
-                std::vector<PullTask> tasks;
-                tasks.push_back(PullTask(bestLocal, 0, view.stateBytes()));
-                return tasks;
+                if (bestLocal != PullTask::STORAGE) {
+                    std::vector<PullTask> tasks;
+                    tasks.push_back(PullTask(bestLocal, 0, view.stateBytes()));
+                    return tasks;
+                }
             }
 
             /* 2. No same-rack peer available: cross-rack transfer scheme. */
@@ -362,11 +366,13 @@ class CsigPeerPolicy : public NearestPeerPolicy
         int pickBestCrossRackDonor(uint32_t node, FleetView &view)
         {
             const std::vector<uint32_t> &resident = view.residentNodes();
+            uint32_t myRack = view.rackOf(node);
             int best = PullTask::STORAGE;
             double bestCap = -1.0;
             for (size_t i = 0; i < resident.size(); i++) {
                 uint32_t d = resident[i];
                 if (d == node) continue;
+                if (_crossRackOnly && view.rackOf(d) == myRack) continue;
                 double cap = 1.0 - view.loadOf(d);
                 if (cap < 0.001) cap = 0.001;
                 if (cap > bestCap) {
@@ -398,11 +404,13 @@ class CsigPeerPolicy : public NearestPeerPolicy
         std::vector<PullTask> planKPeers(uint32_t node, FleetView &view)
         {
             const std::vector<uint32_t> &resident = view.residentNodes();
+            uint32_t myRack = view.rackOf(node);
             struct Cand { uint32_t id; double cap; };
             std::vector<Cand> cands;
             for (size_t i = 0; i < resident.size(); i++) {
                 uint32_t d = resident[i];
                 if (d == node) continue;
+                if (_crossRackOnly && view.rackOf(d) == myRack) continue;
                 double cap = 1.0 - view.loadOf(d);
                 if (cap < 0.001) cap = 0.001;
                 cands.push_back({d, cap});
@@ -510,6 +518,7 @@ class CsigPeerPolicy : public NearestPeerPolicy
         bool _ecmp;
         std::mt19937 _rng;
         csig_metric_fn_t _csigMetricFn;
+        bool _crossRackOnly;
 
         std::deque<uint32_t> _relayQueue;
         std::map<uint32_t, uint32_t> _relaySlots;

@@ -54,6 +54,7 @@
 --transfer_k: # number of active donor nodes in k_peers mode (default: 4)
 --transfer_fanout: # number of child booting nodes per parent in relay mode (default: 2)
 --chunk_size: # size of each parameter transfer chunk in bytes (default: 100000)
+--cross_rack_only: # in --expt=5 --warmup=peer, skip same-rack NVLink and force cross-rack fabric transfers (default: 0)
 
 # log format
 ## type1: flow start
