@@ -1,0 +1,8 @@
+wrote /home/lgroves2/CS-740-Project/experiments/csv/s5_expt4_bd6-latency.csv and /home/lgroves2/CS-740-Project/experiments/csv/s5_expt4_bd6-fleet.csv
+flows_completed   13048 (base 7488, surge 5560)
+surge_start_ms    100.0
+fleet             start 6 -> peak 10 -> final 3
+p99_fct_base_us   282.7
+p99_fct_peak_us   13199.7  (46.7x baseline)
+p99_recovery_ms   60.0
+degradation_ms    743.8  (integral of relative p99 inflation)

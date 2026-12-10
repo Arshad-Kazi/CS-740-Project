@@ -1,0 +1,8 @@
+testbed,config,boot_p50_ms,base_p99_fct_us,peak_p99_fct_ms,degradation_ms
+Expt 4 (Zero-Traffic Boot),bootdelay=6ms,6,282.7,13.1997,743.8
+Expt 4 (Zero-Traffic Boot),bootdelay=10ms,10,287.4,18.0847,1369.2
+Expt 4 (Zero-Traffic Boot),bootdelay=20ms,20,308.5,18.504099999999998,2402.8
+Expt 4 (Zero-Traffic Boot),bootdelay=40ms,40,306.9,227.1294,101479.6
+Expt 4 (Zero-Traffic Boot),bootdelay=53ms,53,306.9,109.93480000000001,41039.5
+Expt 5 (Packed NVLink),k_peers (k=16),6.0,252.2,4.282,217.5
+Expt 5 (Spread Cross-Rack),k_peers (k=16),40.5,318.7,43.322900000000004,12080.6

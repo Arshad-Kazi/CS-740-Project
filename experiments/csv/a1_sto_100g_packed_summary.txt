@@ -1,0 +1,11 @@
+serving_flows     13046 (base 7487, surge 5559)
+surge_start_ms    100.0
+p99_fct_base_us   303.5
+p99_fct_peak_us   42567.0  (140.3x)
+degradation_ms    14377.0   <-- bottom line, includes donor cost
+
+warm_done         24  (stuck 0)
+warm_p50/p99/max  52.006 / 80.576 / 80.576 ms
+first/last_ready  52.005 / 312.008 ms
+bytes storage/local/remote  1200.000 / 0.000 / 0.000 MB
+peak_fleet        24   node_seconds 7.808

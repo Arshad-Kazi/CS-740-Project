@@ -1,0 +1,9 @@
+wrote /home/lgroves2/CS-740-Project/experiments/csv/s5_expt4_bd53-latency.csv and /home/lgroves2/CS-740-Project/experiments/csv/s5_expt4_bd53-fleet.csv
+flows_completed   13049 (base 7489, surge 5560)
+surge_start_ms    100.0
+fleet             start 6 -> peak 9 -> final 3
+p99_fct_base_us   306.9
+p99_fct_peak_us   109934.8  (358.3x baseline)
+p99_recovery_ms   30.0
+degradation_ms    41039.5  (integral of relative p99 inflation)
+runstats          tag p2c/target/ecmp final_active 3 max_servers 64 starts 16 stops 13 server_seconds 2.3480 dispatches 13050 servers_used 11 backend_maxmean 2.6836 fabric_bytes 1184030540 user_requests 13050 fct_mean_us 27677.8869 fct_p50_us 2513.2414 fct_p90_us 89325.6775 fct_p99_us 109592.4641 fct_max_us 109940.1099 scaler_ticks 200 scale_ups 7 scale_downs 13
