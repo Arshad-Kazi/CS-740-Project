@@ -11,12 +11,26 @@
 #   ./scripts/run_autoscale.sh boot      sweep boot delay (the headline result)
 #   ./scripts/run_autoscale.sh control   sweep control interval
 #   ./scripts/run_autoscale.sh path      ECMP vs CONGA fabric load balancing
-#   ./scripts/run_autoscale.sh all       everything
+#   ./scripts/run_autoscale.sh all       everything above
+#
+# Ways a new server gets ready (--scale_mode). These write to their own
+# folders, so they never overwrite the results of the sweeps above:
+#
+#   ./scripts/run_autoscale.sh modes        fixed / storage / k_peers / single,
+#                                           all ECMP      -> results_modes_ecmp
+#   ./scripts/run_autoscale.sh kpeers_path  k_peers with every routing pair:
+#                                           user ECMP|CONGA x chunks ECMP|CSIG
+#                                                         -> results_kpeers_path
 #
 set -u
 
 HTSIM=./htsim
-OUT=${OUT:-results_autoscale}
+case "${1:-all}" in
+    modes)       DEFAULT_OUT=results_modes_ecmp ;;
+    kpeers_path) DEFAULT_OUT=results_kpeers_path ;;
+    *)           DEFAULT_OUT=results_autoscale ;;
+esac
+OUT=${OUT:-$DEFAULT_OUT}
 BUCKET=${BUCKET:-2}
 
 # p99 on a heavy-tailed workload is noisy, so every config runs over several
@@ -99,16 +113,47 @@ sweep_path() {
     done
 }
 
+# How a new server gets its model weights. User traffic and weight traffic
+# both use ECMP, so only the scale mode changes between configs.
+sweep_modes() {
+    echo "== how new servers get ready (all ECMP) =="
+    local common="--scaler=target --lb_server=p2c --lb_path=ecmp"
+    run_one "fixed"   $common --scale_mode=fixed
+    run_one "storage" $common --scale_mode=storage
+    run_one "k_peers" $common --scale_mode=transfer --transfer_mode=k_peers --transfer_path=ecmp
+    run_one "single"  $common --scale_mode=transfer --transfer_mode=single  --transfer_path=ecmp
+}
+
+# k_peers with every routing pair: the core switch for user requests
+# (--lb_path) and for weight chunks (--transfer_path) are chosen separately.
+sweep_kpeers_path() {
+    echo "== k_peers: user routing x weight-chunk routing =="
+    local user chunk
+    for user in ecmp conga; do
+        for chunk in ecmp csig; do
+            run_one "user_${user}-chunk_${chunk}" --scaler=target --lb_server=p2c \
+                --lb_path=$user --scale_mode=transfer --transfer_mode=k_peers \
+                --transfer_path=$chunk
+        done
+    done
+}
+
+case "${1:-all}" in
+    scaler|lb|boot|control|path|all|modes|kpeers_path) ;;
+    *) echo "usage: $0 {scaler|lb|boot|control|path|all|modes|kpeers_path}"; exit 1 ;;
+esac
+
 : > "$OUT/runs.csv"
 
 case "${1:-all}" in
-    scaler)  sweep_scaler ;;
-    lb)      sweep_lb ;;
-    boot)    sweep_boot ;;
-    control) sweep_control ;;
-    path)    sweep_path ;;
-    all)     sweep_scaler; sweep_lb; sweep_boot; sweep_control; sweep_path ;;
-    *)       echo "usage: $0 {scaler|lb|boot|control|path|all}"; exit 1 ;;
+    scaler)      sweep_scaler ;;
+    lb)          sweep_lb ;;
+    boot)        sweep_boot ;;
+    control)     sweep_control ;;
+    path)        sweep_path ;;
+    all)         sweep_scaler; sweep_lb; sweep_boot; sweep_control; sweep_path ;;
+    modes)       sweep_modes ;;
+    kpeers_path) sweep_kpeers_path ;;
 esac
 
 echo

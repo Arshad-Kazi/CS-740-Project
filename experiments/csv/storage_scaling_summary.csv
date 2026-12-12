@@ -1,0 +1,6 @@
+scheme,storage_nodes,seeds,median_boot_p50_ms,median_boot_p99_ms,median_peak_p99_us,median_degradation_ms,median_done,median_stuck
+storage,1,5,154.036,160.153,229559.500,83927.355,11.000,0.000
+storage,2,5,85.564,119.912,113412.900,45832.043,15.000,0.000
+storage,4,5,44.664,96.974,59026.700,19729.505,22.000,0.000
+storage,8,5,40.008,40.009,56084.200,15777.349,24.000,0.000
+k_peers (k=16),any,5,42.565,64.045,64047.200,11909.259,23.000,0.000

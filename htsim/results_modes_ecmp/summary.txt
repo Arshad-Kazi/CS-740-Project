@@ -1,0 +1,10 @@
+config               n   p99 ratio  degradation_ms (med [min-max])   server_s  peak_fleet
+--------------------------------------------------------------------------------------
+fixed                5        48.9       561 [  339-  864]           2.68        13
+storage              5        47.4       619 [  513- 1056]           2.79        14
+k_peers              5        40.7       480 [  281-  972]           2.89        13
+single               5        48.7       592 [  464-  821]           3.02        14
+
+degradation_ms = integral of relative p99 inflation after the surge.
+Lower is better. Overlapping [min-max] spreads mean the difference
+between two configs is not resolved by this many seeds.

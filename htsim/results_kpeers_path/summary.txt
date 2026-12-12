@@ -1,0 +1,10 @@
+config               n   p99 ratio  degradation_ms (med [min-max])   server_s  peak_fleet
+--------------------------------------------------------------------------------------
+user_ecmp-chunk_ecmp   5        40.7       480 [  281-  972]           2.89        13
+user_ecmp-chunk_csig   5        43.0       414 [  248-  905]           2.92        14
+user_conga-chunk_ecmp   5        52.5       517 [  375-  662]           2.90        14
+user_conga-chunk_csig   5        47.1       582 [  305-  677]           2.84        14
+
+degradation_ms = integral of relative p99 inflation after the surge.
+Lower is better. Overlapping [min-max] spreads mean the difference
+between two configs is not resolved by this many seeds.
